@@ -1,0 +1,1339 @@
+import pandas as pd
+import numpy as np
+import os
+import re
+from itertools import product
+
+
+def format_formula(formula_dict):
+    """格式化分子式，原子数量为1时省略数字"""
+    elements_order = ['C', 'H', 'O', 'N', 'S', 'P']
+    parts = []
+    for element in elements_order:
+        if element in formula_dict and formula_dict[element] > 0:
+            count = formula_dict[element]
+            if count == 1:
+                parts.append(element)
+            else:
+                parts.append(f"{element}{count}")
+    return ''.join(parts)
+
+
+def check_nitrogen_rule(mz_value, n_count):
+    """检查氮规则：N原子数为偶数/0时，m/z整数部分应为奇数；N原子数为奇数时，m/z整数部分应为偶数"""
+    try:
+        mz_float = float(mz_value)
+        # 获取整数部分
+        mz_int_part = int(np.floor(mz_float))
+
+        # 获取奇偶性
+        n_parity = n_count % 2  # 0表示偶数，1表示奇数
+        mz_parity = mz_int_part % 2  # 0表示偶数，1表示奇数
+
+        # 规则：N偶数/0 -> m/z整数应为奇数 (mz_parity=1)
+        #       N奇数 -> m/z整数应为偶数 (mz_parity=0)
+        if n_parity == 0 and mz_parity == 1:
+            return True
+        elif n_parity == 1 and mz_parity == 0:
+            return True
+        else:
+            return False
+    except:
+        return False
+
+
+def count_nitrogen(formula_str):
+    """计算分子式中的氮原子数"""
+    if not isinstance(formula_str, str) or formula_str.strip() == "":
+        return 0
+
+    n_count = 0
+    i = 0
+    while i < len(formula_str):
+        if formula_str[i] == 'N':
+            j = i + 1
+            while j < len(formula_str) and formula_str[j].isdigit():
+                j += 1
+            if j == i + 1:  # 没有数字，表示1个原子
+                n_count += 1
+            else:
+                n_count += int(formula_str[i + 1:j])
+            i = j
+        else:
+            i += 1
+    return n_count
+
+
+def parse_formula(formula_str):
+    """解析分子式字符串，返回原子计数字典"""
+    counts = {'C': 0, 'H': 0, 'O': 0, 'N': 0, 'S': 0, 'P': 0}
+    i = 0
+    while i < len(formula_str):
+        if formula_str[i].isalpha():
+            element = formula_str[i]
+            j = i + 1
+            while j < len(formula_str) and formula_str[j].isdigit():
+                j += 1
+            if j == i + 1:  # 没有数字，表示1个原子
+                count = 1
+            else:
+                count = int(formula_str[i + 1:j])
+            if element in counts:
+                counts[element] = count
+            i = j
+        else:
+            i += 1
+    return counts
+
+
+def parse_msms_data(msms_str):
+    """解析MS/MS字符串，返回包含(mz, intensity)元组的列表，并计算统计信息"""
+    if pd.isna(msms_str) or not msms_str:
+        return [], 0, 0, 0, [], []
+
+    fragments = []
+    total_intensity = 0
+    max_intensity = 0
+    fragment_count = 0
+
+    # 存储排除的特定碎片
+    excluded_fragments = []
+    normal_fragments = []
+
+    try:
+        # 使用逗号作为主要分隔符
+        parts = str(msms_str).split(',')
+        for part in parts:
+            part = part.strip()
+            if not part:
+                continue
+
+            # 解析格式为 "mz:intensity"
+            if ':' in part:
+                mz_str, intensity_str = part.split(':', 1)
+                try:
+                    mz = float(mz_str.strip())
+                    intensity = float(intensity_str.strip())
+                    fragments.append((mz, intensity))
+                    total_intensity += intensity
+                    if intensity > max_intensity:
+                        max_intensity = intensity
+                    fragment_count += 1
+
+                    # 检查是否为需要排除的特定碎片
+                    is_excluded = (
+                            (157.0736 <= mz <= 157.1036) or  # 157.0886 ± 0.015
+                            (170.08143 <= mz <= 170.11143) or  # 170.09643 ± 0.015
+                            (234.04333 <= mz <= 234.07333) or  # 234.05833 ± 0.015
+                            (252.05399 <= mz <= 252.08399) or  # 252.06899 ± 0.015
+                            (186.07634 <= mz <= 186.10634)  # 186.09134 ± 0.015
+                    )
+
+                    if is_excluded:
+                        excluded_fragments.append((mz, intensity))
+                    else:
+                        normal_fragments.append((mz, intensity))
+
+                except ValueError:
+                    continue
+    except Exception as e:
+        print(f"解析MS/MS数据时出错: {e}")
+
+    return fragments, total_intensity, max_intensity, fragment_count, excluded_fragments, normal_fragments
+
+
+def calculate_feature_ions_stats(feature_ions_str):
+    """计算feature ions字符串中的碎片数量和强度总和"""
+    if pd.isna(feature_ions_str) or not feature_ions_str:
+        return 0, 0.0
+
+    # 按逗号分割每个碎片
+    fragments = str(feature_ions_str).split(',')
+    fragment_count = len(fragments)
+    total_intensity = 0.0
+
+    for fragment in fragments:
+        fragment = fragment.strip()
+        if ':' in fragment:
+            try:
+                # 提取强度值（冒号后的部分）
+                intensity_str = fragment.split(':')[1]
+                intensity = float(intensity_str)
+                total_intensity += intensity
+            except (ValueError, IndexError):
+                continue
+
+    return fragment_count, total_intensity
+
+
+def check_170_0964_condition(msms_fragments, intensity_threshold=30):
+    """检查MS/MS碎片中是否有强度≥30的碎片在170.0964 ± 0.015范围内"""
+    for fragment_mz, fragment_intensity in msms_fragments:
+        # 检查m/z是否在目标范围内且强度≥阈值
+        if 170.0814 <= fragment_mz <= 170.1114 and fragment_intensity >= intensity_threshold:
+            return True
+    return False
+
+
+def get_sorted_normal_fragments(msms_str, top_n=None):
+    """获取排除特定碎片后按强度降序排列的碎片列表"""
+    _, _, _, _, _, normal_fragments = parse_msms_data(msms_str)
+
+    # 按强度降序排序
+    sorted_fragments = sorted(normal_fragments, key=lambda x: x[1], reverse=True)
+
+    if top_n is not None and len(sorted_fragments) > top_n:
+        sorted_fragments = sorted_fragments[:top_n]
+
+    return sorted_fragments
+
+
+def get_intensity_thresholds(msms_str):
+    """获取前3和前5的响应强度阈值"""
+    _, _, _, _, _, normal_fragments = parse_msms_data(msms_str)
+
+    # 按强度降序排序
+    sorted_fragments = sorted(normal_fragments, key=lambda x: x[1], reverse=True)
+
+    # 获取前3强度阈值
+    top3_threshold = 0
+    if len(sorted_fragments) >= 3:
+        top3_threshold = sorted_fragments[2][1]  # 第3个碎片（索引2）的强度
+    elif len(sorted_fragments) > 0:
+        top3_threshold = sorted_fragments[-1][1]  # 最后一个碎片的强度
+
+    # 获取前5强度阈值
+    top5_threshold = 0
+    if len(sorted_fragments) >= 5:
+        top5_threshold = sorted_fragments[4][1]  # 第5个碎片（索引4）的强度
+    elif len(sorted_fragments) > 0:
+        top5_threshold = sorted_fragments[-1][1]  # 最后一个碎片的强度
+
+    return top3_threshold, top5_threshold
+
+
+def check_top_n_condition(matched_fragments, normal_fragments, top_n):
+    """检查匹配的碎片中是否有在正常碎片的前top_n中"""
+    if top_n == 0 or not normal_fragments or not matched_fragments:
+        return False
+
+    # 获取前top_n个最高强度的m/z值
+    top_mz_values = [fragment[0] for fragment in normal_fragments[:top_n]]
+
+    # 检查匹配的碎片中是否有在前top_n中的
+    for fragment_mz, fragment_intensity in matched_fragments:
+        # 使用m/z的精确匹配（考虑到解析时的精度）
+        for top_mz in top_mz_values:
+            if abs(fragment_mz - top_mz) < 0.0001:
+                return True
+
+    # 如果top_n大于实际碎片数，检查是否在所有正常碎片中
+    if len(normal_fragments) < top_n:
+        all_mz_values = [fragment[0] for fragment in normal_fragments]
+        for fragment_mz, fragment_intensity in matched_fragments:
+            for mz in all_mz_values:
+                if abs(fragment_mz - mz) < 0.0001:
+                    return True
+
+    return False
+
+
+def calculate_elemental_composition_with_msms(input_path, ppm_tolerance=10):
+    """
+    计算m/z可能的元素组成，同时检查MS/MS中的170.0964碎片条件
+
+    参数:
+    input_path: 输入Excel文件路径
+    ppm_tolerance: ppm容差范围，默认±10ppm
+
+    返回:
+    DataFrame: 包含结果的数据框
+    """
+    try:
+        # 检查文件是否存在
+        if not os.path.exists(input_path):
+            raise FileNotFoundError(f"输入文件不存在: {input_path}")
+
+        # 读取Excel文件
+        df = pd.read_excel(input_path)
+        print(f"成功读取文件: {input_path}")
+        print(f"数据行数: {len(df)}")
+
+        # 检查必需的列
+        if 'm/z' not in df.columns:
+            raise ValueError("输入文件中缺少'm/z'列")
+        if 'MS/MS' not in df.columns:
+            raise ValueError("输入文件中缺少'MS/MS'列")
+
+        # 定义元素质量（精确质量）
+        element_masses = {
+            'C': 12.0000000,
+            'H': 1.007825032,
+            'O': 15.994914620,
+            'N': 14.003074005,
+            'S': 31.972071000,
+            'P': 30.973761998
+        }
+
+        # 原子数量限制
+        atom_limits = {
+            'C': (0, 100),
+            'H': (0, 100),
+            'O': (0, 20),
+            'N': (0, 10),
+            'S': (0, 3),
+            'P': (0, 3)
+        }
+
+        print(f"\n元素质量:")
+        for elem, mass in element_masses.items():
+            print(f"  {elem}: {mass:.8f}")
+
+        print(f"\n原子数量限制:")
+        for elem, (min_val, max_val) in atom_limits.items():
+            print(f"  {elem}: {min_val}-{max_val}")
+
+        print(f"\nC-H-N关系约束: H ≤ 2×C + N + 3")
+        print(f"ppm容差: ±{ppm_tolerance}")
+        print(f"170.0964碎片条件: 强度≥30")
+
+        # 结果列表
+        all_results = []
+
+        # 处理每一行数据
+        for idx, row in df.iterrows():
+            if idx % 10 == 0:
+                print(f"处理进度: {idx + 1}/{len(df)}")
+
+            mz_value = row['m/z']
+            msms_value = row['MS/MS']
+
+            if pd.isna(mz_value):
+                all_results.append("")
+                continue
+
+            try:
+                # 检查MS/MS中的170.0964碎片条件
+                msms_fragments, _, _, _, _, _ = parse_msms_data(msms_value)
+                if not check_170_0964_condition(msms_fragments, intensity_threshold=30):
+                    all_results.append("")
+                    continue
+
+                mz = float(mz_value)
+                formulas_found = []
+
+                # 计算质量容差
+                tolerance = mz * ppm_tolerance / 1e6
+
+                # 使用优化的搜索策略
+                # 先枚举S和P（数量少），再枚举其他元素
+                for s_count in range(0, 4):
+                    for p_count in range(0, 4):
+                        # 计算S和P的质量
+                        sp_mass = s_count * element_masses['S'] + p_count * element_masses['P']
+
+                        # 如果已经超过mz+容差，跳过
+                        if sp_mass > mz + tolerance:
+                            continue
+
+                        # 枚举N（从3开始，因为我们只关心N>2的结果）
+                        for n_count in range(3, 11):
+                            n_mass = n_count * element_masses['N']
+
+                            # 枚举C
+                            max_c = min(100, int((mz - sp_mass - n_mass + tolerance) / element_masses['C']))
+                            for c_count in range(0, max_c + 1):
+                                c_mass = c_count * element_masses['C']
+
+                                # 枚举O
+                                max_o = min(20, int((mz - sp_mass - n_mass - c_mass + tolerance) / element_masses['O']))
+                                for o_count in range(0, max_o + 1):
+                                    o_mass = o_count * element_masses['O']
+
+                                    # 计算剩余的H质量
+                                    remaining_mass = mz - (sp_mass + n_mass + c_mass + o_mass)
+
+                                    # 计算H的近似值
+                                    h_approx = int(round(remaining_mass / element_masses['H']))
+
+                                    # 在近似值附近搜索
+                                    search_range = 10
+                                    h_min = max(0, h_approx - search_range)
+                                    h_max = min(100, h_approx + search_range)
+
+                                    for h_count in range(h_min, h_max + 1):
+                                        # 计算总质量
+                                        total_mass = (sp_mass + n_mass + c_mass + o_mass +
+                                                      h_count * element_masses['H'])
+
+                                        # 检查质量容差
+                                        if abs(total_mass - mz) <= tolerance:
+                                            # 检查C-H-N关系
+                                            if h_count <= 2 * c_count + n_count + 3:
+                                                # 检查氮规则
+                                                if check_nitrogen_rule(mz_value, n_count):
+                                                    # 构建分子式
+                                                    formula_dict = {
+                                                        'C': c_count,
+                                                        'H': h_count,
+                                                        'O': o_count,
+                                                        'N': n_count,
+                                                        'S': s_count,
+                                                        'P': p_count
+                                                    }
+                                                    formula = format_formula(formula_dict)
+                                                    formulas_found.append(formula)
+
+                # 去重
+                unique_formulas = list(set(formulas_found))
+
+                # 用逗号连接分子式
+                if unique_formulas:
+                    # 按氮原子数排序
+                    unique_formulas.sort(key=lambda x: count_nitrogen(x), reverse=True)
+                    result_str = ", ".join(unique_formulas)
+                else:
+                    result_str = ""
+
+                all_results.append(result_str)
+
+            except Exception as e:
+                print(f"处理第 {idx + 1} 行时出错: {e}")
+                all_results.append("")
+
+        # 添加结果列
+        df['elemental composition'] = all_results
+
+        # 筛选出有分子式的行
+        result_df = df[df['elemental composition'].astype(bool)].copy()
+
+        print(f"\n计算完成，共找到 {len(result_df)} 个符合条件的分子式")
+
+        # 添加氮原子数列
+        if len(result_df) > 0:
+            result_df['Nitrogen_Count'] = result_df['elemental composition'].apply(
+                lambda x: count_nitrogen(x.split(',')[0]) if x else 0
+            )
+
+            # 重新排序列顺序
+            cols = list(result_df.columns)
+            cols.remove('Nitrogen_Count')
+            cols = ['Nitrogen_Count'] + cols
+            result_df = result_df[cols]
+
+        return result_df
+
+    except Exception as e:
+        print(f"处理过程中出现错误: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
+
+
+def is_dipeptide(name):
+    """检查name是否为二肽"""
+    if not isinstance(name, str):
+        return False
+
+    # 氨基酸列表
+    amino_acids = ['V', 'K', 'F', 'S', 'T', 'W', 'Y', 'P', 'I', 'L', 'M', 'A', 'R', 'N', 'D', 'E', 'Q', 'G',
+                   'H', 'C', 'HYP']
+
+    # 检查是否为两个字母的二肽
+    if len(name) == 2:
+        # 检查两个字符是否都在氨基酸列表中
+        if name[0] in amino_acids and name[1] in amino_acids:
+            return True
+
+    # 检查是否为带有修饰的二肽
+    elif '-' in name:
+        parts = name.split('-')
+        if len(parts) == 2:
+            part1, part2 = parts
+            # 检查是否都是氨基酸
+            if (part1 in amino_acids and part2 in amino_acids) or \
+                    (part1 in amino_acids and part2 == 'HYP') or \
+                    (part1 == 'HYP' and part2 in amino_acids):
+                return True
+
+    return False
+
+
+def is_ile_leu_dipeptide(name):
+    """检查name是否为含有I和L的二肽"""
+    if not isinstance(name, str):
+        return False
+
+    # 氨基酸列表
+    amino_acids = ['V', 'K', 'F', 'S', 'T', 'W', 'Y', 'P', 'I', 'L', 'M', 'A', 'R', 'N', 'D', 'E', 'Q', 'G',
+                   'H', 'C', 'HYP']
+
+    # 检查是否为两个字母的二肽
+    if len(name) == 2:
+        # 检查是否包含I和L的组合
+        patterns = ['VI', 'VL', 'EI', 'EL', 'GI', 'GL', 'IV', 'LV', 'IE', 'LE', 'IG', 'LG']
+        # 扩展所有可能的二肽组合
+        for aa in amino_acids:
+            if aa != 'I' and aa != 'L':
+                patterns.extend([aa + 'I', aa + 'L', 'I' + aa, 'L' + aa])
+        return name in patterns
+
+    # 检查是否为带有修饰的二肽
+    elif '-' in name:
+        # 检查L-HYP和I-HYP、HYP-I和HYP-L等模式
+        parts = name.split('-')
+        if len(parts) == 2:
+            part1, part2 = parts
+            # 检查是否包含I和L
+            if ('I' in part1 or 'I' in part2) and ('L' in part1 or 'L' in part2):
+                return True
+            # 检查是否为I/L与HYP的组合
+            if (part1 in ['I', 'L'] and part2 == 'HYP') or (part2 in ['I', 'L'] and part1 == 'HYP'):
+                return True
+
+    return False
+
+
+def is_amino_acid(name):
+    """检查name是否为二十种氨基酸"""
+    if not isinstance(name, str):
+        return False
+
+    # 二十种氨基酸列表
+    amino_acids = ['V', 'K', 'F', 'S', 'T', 'W', 'Y', 'P', 'I', 'L', 'M', 'A', 'R', 'N', 'D', 'E', 'Q', 'G',
+                   'H', 'C']
+
+    return name in amino_acids
+
+
+def is_ile_or_leu(name):
+    """检查name是否为I或L氨基酸"""
+    if not isinstance(name, str):
+        return False
+    return name in ['I', 'L']
+
+
+def merge_close_rt_amino_acids(amino_acids):
+    """合并RT差值在0.1范围内的同一种氨基酸，只保留总响应最高的"""
+    if not amino_acids:
+        return []
+
+    # 按氨基酸名称分组
+    amino_acids_by_name = {}
+    for aa in amino_acids:
+        name = aa['name']
+        if name not in amino_acids_by_name:
+            amino_acids_by_name[name] = []
+        amino_acids_by_name[name].append(aa)
+
+    merged_results = []
+
+    for name, aa_list in amino_acids_by_name.items():
+        # 排除I和L氨基酸，不对它们进行RT合并
+        if is_ile_or_leu(name):
+            # 对于I和L，直接保留所有
+            merged_results.extend(aa_list)
+            continue
+
+        # 按RT排序
+        aa_list_sorted = sorted(aa_list, key=lambda x: float(x.get('RT', 0)))
+
+        # 合并RT差值在0.1范围内的
+        i = 0
+        while i < len(aa_list_sorted):
+            current = aa_list_sorted[i]
+            rt = float(current.get('RT', 0))
+
+            # 找出与当前RT差值在0.1范围内的所有氨基酸
+            close_group = [current]
+            j = i + 1
+            while j < len(aa_list_sorted):
+                next_rt = float(aa_list_sorted[j].get('RT', 0))
+                if abs(next_rt - rt) <= 0.1:
+                    close_group.append(aa_list_sorted[j])
+                    j += 1
+                else:
+                    break
+
+            # 在组中选择总响应最高的
+            best_in_group = max(close_group, key=lambda x: x.get('_total_intensity', 0))
+            merged_results.append(best_in_group)
+
+            i = j
+
+    return merged_results
+
+
+def merge_close_rt_compounds(compounds):
+    """合并RT差值在0.1范围内的同一种化合物（除了I、L氨基酸），只保留总响应最高的"""
+    if not compounds:
+        return []
+
+    # 按化合物名称分组
+    compounds_by_name = {}
+    for compound in compounds:
+        name = compound['name']
+        if name not in compounds_by_name:
+            compounds_by_name[name] = []
+        compounds_by_name[name].append(compound)
+
+    merged_results = []
+
+    for name, compound_list in compounds_by_name.items():
+        # 排除I和L氨基酸，不对它们进行RT合并
+        if is_ile_or_leu(name):
+            # 对于I和L，直接保留所有
+            merged_results.extend(compound_list)
+            continue
+
+        # 按RT排序
+        compound_list_sorted = sorted(compound_list, key=lambda x: float(x.get('RT', 0)))
+
+        # 合并RT差值在0.1范围内的
+        i = 0
+        while i < len(compound_list_sorted):
+            current = compound_list_sorted[i]
+            rt = float(current.get('RT', 0))
+
+            # 找出与当前RT差值在0.1范围内的所有化合物
+            close_group = [current]
+            j = i + 1
+            while j < len(compound_list_sorted):
+                next_rt = float(compound_list_sorted[j].get('RT', 0))
+                if abs(next_rt - rt) <= 0.1:
+                    close_group.append(compound_list_sorted[j])
+                    j += 1
+                else:
+                    break
+
+            # 在组中选择总响应最高的
+            best_in_group = max(close_group, key=lambda x: x.get('_total_intensity', 0))
+            merged_results.append(best_in_group)
+
+            i = j
+
+    return merged_results
+
+
+def database_matching(elemental_df, database_path):
+    """
+    数据库匹配函数
+
+    参数:
+    elemental_df: 元素组成计算结果DataFrame
+    database_path: 数据库文件路径
+
+    返回:
+    DataFrame: 匹配结果
+    """
+    try:
+        # 检查文件是否存在
+        if not os.path.exists(database_path):
+            raise FileNotFoundError(f"数据库文件不存在: {database_path}")
+
+        # 读取数据库文件
+        database_df = pd.read_excel(database_path)
+        print(f"数据库文件行数: {len(database_df)}")
+
+        # 检查必要的列是否存在
+        required_db_cols = ['M+H', 'name', 'Derivatization-formula', 'feature1', 'feature2']
+        for col in required_db_cols:
+            if col not in database_df.columns:
+                raise ValueError(f"数据库文件中缺少必需的列: {col}")
+
+        # 预处理数据库数据，确保feature1和feature2是数值类型或正确处理逗号分隔的数值
+        def parse_feature_values(feature_str):
+            """解析feature1和feature2列中的值，支持逗号分隔的多个数值"""
+            if pd.isna(feature_str):
+                return []
+
+            # 转换为字符串并分割
+            values = str(feature_str).split(',')
+            numeric_values = []
+
+            for val in values:
+                try:
+                    # 去除空格并转换为浮点数
+                    numeric_val = float(val.strip())
+                    numeric_values.append(numeric_val)
+                except ValueError:
+                    # 如果无法转换为数字，跳过
+                    continue
+
+            return numeric_values
+
+        # 存储所有结果
+        all_results = []
+
+        # 处理每一行元素组成数据
+        for idx, elemental_row in elemental_df.iterrows():
+            if idx % 100 == 0:
+                print(f"数据库匹配进度: {idx + 1}/{len(elemental_df)}")
+
+            input_mz = elemental_row['m/z']
+            input_msms = str(elemental_row['MS/MS'])
+
+            # 解析MS/MS数据
+            msms_fragments, total_intensity, max_intensity, fragment_count, excluded_fragments, normal_fragments = parse_msms_data(
+                input_msms)
+
+            # 获取排除特定碎片后的前5和前3响应碎片
+            top5_normal_fragments = get_sorted_normal_fragments(input_msms, top_n=5)
+            top3_normal_fragments = get_sorted_normal_fragments(input_msms, top_n=3)
+
+            # 获取前3和前5的响应强度阈值
+            top3_threshold, top5_threshold = get_intensity_thresholds(input_msms)
+
+            # 第一步筛选：在数据库中查找匹配项
+            first_step_matches = []
+            for db_idx, db_row in database_df.iterrows():
+                db_mh = db_row['M+H']
+                db_name = db_row['name']
+                db_derivatization_formula = db_row['Derivatization-formula']
+                db_feature1 = db_row['feature1']
+                db_feature2 = db_row['feature2']
+
+                # 计算ppm值
+                if not pd.isna(input_mz) and not pd.isna(db_mh):
+                    ppm = (input_mz - db_mh) * 1000000 / db_mh
+                    ppm_condition = -10 <= ppm <= 10
+                else:
+                    ppm_condition = False
+
+                # 检查170.0964条件已经在元素组成计算中检查过，这里不再重复检查
+
+                # 如果第一步条件满足，记录匹配信息
+                if ppm_condition:
+                    first_step_matches.append({
+                        'db_mh': db_mh,
+                        'db_name': db_name,
+                        'db_derivatization_formula': db_derivatization_formula,
+                        'db_feature1': db_feature1,
+                        'db_feature2': db_feature2,
+                        'ppm': ppm
+                    })
+
+            # 如果有第一步匹配结果，进行第二步筛选
+            for match in first_step_matches:
+                # 解析feature1和feature2中的多个数值（逗号分隔）
+                feature1_values = parse_feature_values(match['db_feature1'])
+                feature2_values = parse_feature_values(match['db_feature2'])
+
+                # 检查MS/MS与feature1和feature2匹配，考虑强度条件
+                matched_fragments_info = []  # 存储匹配的碎片信息 (mz, intensity)
+
+                # 存储feature1和feature2的匹配强度信息
+                feature1_matched_intensities = []
+                feature2_matched_intensities = []
+
+                # 存储feature1和feature2匹配的碎片详细信息
+                feature1_matched_fragments = []
+                feature2_matched_fragments = []
+
+                # 检查MS/MS与feature1匹配
+                for feature1_val in feature1_values:
+                    for fragment_mz, fragment_intensity in msms_fragments:
+                        if abs(fragment_mz - feature1_val) <= 0.015:
+                            matched_fragments_info.append((fragment_mz, fragment_intensity))
+                            feature1_matched_intensities.append(fragment_intensity)
+                            feature1_matched_fragments.append((fragment_mz, fragment_intensity))
+                            break
+
+                # 检查MS/MS与feature2匹配
+                for feature2_val in feature2_values:
+                    for fragment_mz, fragment_intensity in msms_fragments:
+                        if abs(fragment_mz - feature2_val) <= 0.015:
+                            matched_fragments_info.append((fragment_mz, fragment_intensity))
+                            feature2_matched_intensities.append(fragment_intensity)
+                            feature2_matched_fragments.append((fragment_mz, fragment_intensity))
+                            break
+
+                # 检查匹配的碎片中是否有在响应前5或前3中的
+                has_top5_match = check_top_n_condition(matched_fragments_info, top5_normal_fragments, 5)
+                has_top3_match = check_top_n_condition(matched_fragments_info, top3_normal_fragments, 3)
+
+                # 根据新的规则确定level
+                level = ""
+                has_feature1_match = len(feature1_matched_intensities) > 0
+                has_feature2_match = len(feature2_matched_intensities) > 0
+
+                # 辅助函数：检查强度范围
+                def all_in_range(intensities, min_val, max_val=None):
+                    if max_val is None:
+                        return all(i >= min_val for i in intensities)
+                    return all(min_val <= i <= max_val for i in intensities)
+
+                def any_in_range(intensities, min_val, max_val=None):
+                    if max_val is None:
+                        return any(i >= min_val for i in intensities)
+                    return any(min_val <= i <= max_val for i in intensities)
+
+                def all_below(intensities, max_val):
+                    return all(i < max_val for i in intensities)
+
+                def get_max_intensity(intensities):
+                    return max(intensities) if intensities else 0
+
+                # Level 1条件：MS/MS与feature1、feature2都有匹配，且每一个feature所匹配到的至少一个值强度≥100，
+                # 并且匹配到的碎片的强度至少有一个匹配碎片在响应前5中
+                if has_feature1_match and has_feature2_match:
+                    any_feature1_100 = any_in_range(feature1_matched_intensities, 100)
+                    any_feature2_100 = any_in_range(feature2_matched_intensities, 100)
+
+                    if any_feature1_100 and any_feature2_100:
+                        if has_top5_match:
+                            level = "level 1"
+
+                # Level 2条件
+                if not level and has_feature1_match and has_feature2_match:
+                    # 第一种情况：MS/MS与feature1、feature2都有匹配，但其中一个feature所有匹配到的碎片强度最高值都在30-100之间，
+                    # 另一个feature至少有一个匹配碎片强度≥100，并且匹配到的碎片强度至少有一个在响应前5中
+                    feature1_max = get_max_intensity(feature1_matched_intensities)
+                    feature2_max = get_max_intensity(feature2_matched_intensities)
+                    any_feature1_100 = any_in_range(feature1_matched_intensities, 100)
+                    any_feature2_100 = any_in_range(feature2_matched_intensities, 100)
+
+                    feature1_max_30_100 = 30 <= feature1_max <= 100
+                    feature2_max_30_100 = 30 <= feature2_max <= 100
+
+                    if (feature1_max_30_100 and any_feature2_100) or (feature2_max_30_100 and any_feature1_100):
+                        if has_top5_match:
+                            level = "level 2"
+
+                    # 第二种情况：MS/MS与feature1、feature2都有匹配，两个feature匹配到的碎片强度最高值都在30-100之间，
+                    # 并且匹配到的碎片强度至少有一个在响应前3中
+                    if not level and feature1_max_30_100 and feature2_max_30_100:
+                        if has_top3_match:
+                            level = "level 2"
+
+                # Level 3条件
+                if not level:
+                    # 第一种情况：MS/MS与两个feature都有匹配，一个feature至少有一个匹配碎片强度≥30，
+                    # 另一个feature所有匹配强度＜30，并且匹配到的碎片的强度至少有一个在响应前3中
+                    if has_feature1_match and has_feature2_match:
+                        any_feature1_30 = any_in_range(feature1_matched_intensities, 30)
+                        any_feature2_30 = any_in_range(feature2_matched_intensities, 30)
+                        feature1_all_lt_30 = all_below(feature1_matched_intensities, 30)
+                        feature2_all_lt_30 = all_below(feature2_matched_intensities, 30)
+
+                        if (any_feature1_30 and feature2_all_lt_30) or (any_feature2_30 and feature1_all_lt_30):
+                            if has_top3_match:
+                                level = "level 3"
+
+                    # 第二种情况：MS/MS与feature1或feature2其中一个有匹配且至少一个匹配到的值冒号后的数字强度≥100，
+                    # 并且匹配到的碎片的强度至少有一个在响应前3中
+                    if not level:
+                        if (has_feature1_match and not has_feature2_match) or (
+                                has_feature2_match and not has_feature1_match):
+                            matched_intensities = feature1_matched_intensities if has_feature1_match else feature2_matched_intensities
+                            if any_in_range(matched_intensities, 100):
+                                if has_top3_match:
+                                    level = "level 3"
+
+                # 如果有level结果，记录匹配信息
+                if level:
+                    # 生成feature ions字符串，格式为 "mz1:intensity1, mz2:intensity2, ..."
+                    feature_ions_parts = []
+                    for mz, intensity in matched_fragments_info:
+                        feature_ions_parts.append(f"{mz:.4f}:{intensity:.2f}")
+                    feature_ions_str = ", ".join(feature_ions_parts)
+
+                    result_row = elemental_row.copy()
+                    result_row['ppm'] = f"{match['ppm']:.2f}"
+                    result_row['name'] = match['db_name']
+                    result_row['derivatives-formulas'] = match['db_derivatization_formula']
+                    result_row['feature ion'] = feature_ions_str
+                    result_row['level results'] = level
+                    # 添加前3和前5的响应强度阈值
+                    result_row['前3响应强度阈值'] = f"{top3_threshold:.2f}"
+                    result_row['前5响应强度阈值'] = f"{top5_threshold:.2f}"
+
+                    # 计算feature ions的统计信息用于去重
+                    fragment_count, total_intensity = calculate_feature_ions_stats(feature_ions_str)
+                    result_row['_fragment_count'] = fragment_count
+                    result_row['_total_intensity'] = total_intensity
+                    result_row['_input_index'] = idx  # 记录输入行索引
+                    # 添加feature1和feature2作为合并依据
+                    result_row['_db_feature1'] = match['db_feature1']
+                    result_row['_db_feature2'] = match['db_feature2']
+                    # 标记是否为二肽
+                    result_row['_is_dipeptide'] = is_dipeptide(match['db_name'])
+                    # 标记是否为I/L二肽
+                    result_row['_is_ile_leu'] = is_ile_leu_dipeptide(match['db_name'])
+                    # 标记是否为二十种氨基酸
+                    result_row['_is_amino_acid'] = is_amino_acid(match['db_name'])
+                    # 存储响应排序信息
+                    result_row['_has_top5_match'] = has_top5_match
+                    result_row['_has_top3_match'] = has_top3_match
+                    # 存储强度阈值
+                    result_row['_top3_threshold'] = top3_threshold
+                    result_row['_top5_threshold'] = top5_threshold
+
+                    all_results.append(result_row)
+
+        # 如果没有匹配结果，创建空DataFrame
+        if not all_results:
+            print("无匹配结果")
+            # 创建包含原始列和新列的DataFrame
+            original_columns = elemental_df.columns.tolist()
+            extra_columns = ['ppm', 'name', 'derivatives-formulas', 'feature ion', 'level results',
+                             '前3响应强度阈值', '前5响应强度阈值']
+            empty_df = pd.DataFrame(columns=original_columns + extra_columns)
+            return empty_df
+
+        # 转换为DataFrame
+        all_df = pd.DataFrame(all_results)
+
+        # 确保所有原始列都存在
+        original_columns = elemental_df.columns.tolist()
+        for col in original_columns:
+            if col not in all_df.columns:
+                all_df[col] = ''
+
+        # 确保所有新列都存在
+        extra_columns = ['ppm', 'name', 'derivatives-formulas', 'feature ion', 'level results',
+                         '前3响应强度阈值', '前5响应强度阈值']
+        for col in extra_columns:
+            if col not in all_df.columns:
+                all_df[col] = ''
+
+        # 确保临时列存在
+        temp_columns = ['_fragment_count', '_total_intensity', '_input_index', '_db_feature1', '_db_feature2',
+                        '_is_dipeptide', '_is_ile_leu', '_is_amino_acid', '_has_top5_match', '_has_top3_match',
+                        '_top3_threshold', '_top5_threshold']
+        for col in temp_columns:
+            if col not in all_df.columns:
+                if col == '_db_feature1' or col == '_db_feature2':
+                    all_df[col] = ''
+                elif col == '_is_dipeptide' or col == '_is_ile_leu' or col == '_is_amino_acid':
+                    all_df[col] = False
+                elif col == '_has_top5_match' or col == '_has_top3_match':
+                    all_df[col] = False
+                elif col == '_top3_threshold' or col == '_top5_threshold':
+                    all_df[col] = 0.0
+                else:
+                    all_df[col] = 0
+
+        print(f"去重前行数: {len(all_df)}")
+
+        # 第一步：合并相同feature1和feature2的name
+        feature_to_names = {}
+
+        for idx, row in all_df.iterrows():
+            input_index = row['_input_index']
+            feature1 = row['_db_feature1']
+            feature2 = row['_db_feature2']
+            name = row['name']
+
+            key = (input_index, feature1, feature2)
+            if key not in feature_to_names:
+                feature_to_names[key] = []
+            if name not in feature_to_names[key]:
+                feature_to_names[key] = feature_to_names[key] + [name]
+
+        # 第二步：为每个合并组选择最佳结果，并合并name
+        merged_results = []
+
+        for key, names in feature_to_names.items():
+            input_index, feature1, feature2 = key
+            merged_name = ', '.join(names)  # 用逗号分隔合并name
+
+            # 获取该组的所有行
+            group_rows = all_df[
+                (all_df['_input_index'] == input_index) &
+                (all_df['_db_feature1'] == feature1) &
+                (all_df['_db_feature2'] == feature2)
+                ]
+
+            # 选择最佳结果 - 修改为优先总响应，其次碎片数量
+            best_row = None
+            for idx, row in group_rows.iterrows():
+                total_intensity = row.get('_total_intensity', 0)
+                fragment_count = row.get('_fragment_count', 0)
+
+                if best_row is None:
+                    best_row = row.copy()
+                    best_row['name'] = merged_name
+                    best_row['_is_dipeptide'] = any(is_dipeptide(name) for name in names)
+                    best_row['_is_ile_leu'] = any(is_ile_leu_dipeptide(name) for name in names)
+                    best_row['_is_amino_acid'] = any(is_amino_acid(name) for name in names)
+                else:
+                    # 优先比较总响应
+                    existing_total_intensity = best_row.get('_total_intensity', 0)
+                    if total_intensity > existing_total_intensity:
+                        best_row = row.copy()
+                        best_row['name'] = merged_name
+                        best_row['_is_dipeptide'] = any(is_dipeptide(name) for name in names)
+                        best_row['_is_ile_leu'] = any(is_ile_leu_dipeptide(name) for name in names)
+                        best_row['_is_amino_acid'] = any(is_amino_acid(name) for name in names)
+                    elif total_intensity == existing_total_intensity:
+                        # 总响应相同，比较碎片数量
+                        existing_fragment_count = best_row.get('_fragment_count', 0)
+                        if fragment_count > existing_fragment_count:
+                            best_row = row.copy()
+                            best_row['name'] = merged_name
+                            best_row['_is_dipeptide'] = any(is_dipeptide(name) for name in names)
+                            best_row['_is_ile_leu'] = any(is_ile_leu_dipeptide(name) for name in names)
+                            best_row['_is_amino_acid'] = any(is_amino_acid(name) for name in names)
+
+            if best_row is not None:
+                merged_results.append(best_row)
+
+        # 转换为DataFrame
+        merged_df = pd.DataFrame(merged_results)
+
+        # 确保临时列存在
+        for col in temp_columns:
+            if col not in merged_df.columns:
+                if col == '_db_feature1' or col == '_db_feature2':
+                    merged_df[col] = ''
+                elif col == '_is_dipeptide' or col == '_is_ile_leu' or col == '_is_amino_acid':
+                    merged_df[col] = False
+                elif col == '_has_top5_match' or col == '_has_top3_match':
+                    merged_df[col] = False
+                elif col == '_top3_threshold' or col == '_top5_threshold':
+                    merged_df[col] = 0.0
+                else:
+                    merged_df[col] = 0
+
+        print(f"合并相同feature1和feature2后行数: {len(merged_df)}")
+
+        # 新的去重逻辑：分离二肽、二十种氨基酸和其他化合物
+        dipeptide_results = []
+        amino_acid_results = []
+        other_compounds_results = []
+
+        # 分离二肽、二十种氨基酸和其他化合物
+        for idx, row in merged_df.iterrows():
+            if row['_is_dipeptide']:
+                dipeptide_results.append(row)
+            elif row['_is_amino_acid']:
+                amino_acid_results.append(row)
+            else:
+                other_compounds_results.append(row)
+
+        print(f"二肽数量: {len(dipeptide_results)}")
+        print(f"二十种氨基酸数量: {len(amino_acid_results)}")
+        print(f"其他化合物数量: {len(other_compounds_results)}")
+
+        # 第一步：所有二肽按输入行去重（同一行内选最优）- 修改为优先总响应，其次碎片数量
+        input_index_to_best_dipeptide = {}
+
+        for row in dipeptide_results:
+            input_index = row['_input_index']
+            total_intensity = row.get('_total_intensity', 0)
+            fragment_count = row.get('_fragment_count', 0)
+
+            if input_index not in input_index_to_best_dipeptide:
+                input_index_to_best_dipeptide[input_index] = row
+            else:
+                existing_row = input_index_to_best_dipeptide[input_index]
+                existing_total_intensity = existing_row.get('_total_intensity', 0)
+
+                # 优先比较总响应
+                if total_intensity > existing_total_intensity:
+                    input_index_to_best_dipeptide[input_index] = row
+                elif total_intensity == existing_total_intensity:
+                    # 总响应相同，比较碎片数量
+                    existing_fragment_count = existing_row.get('_fragment_count', 0)
+                    if fragment_count > existing_fragment_count:
+                        input_index_to_best_dipeptide[input_index] = row
+
+        # 第二步：分离I/L二肽和其他二肽
+        ile_leu_dipeptides = [row for row in input_index_to_best_dipeptide.values() if row['_is_ile_leu']]
+        other_dipeptides = [row for row in input_index_to_best_dipeptide.values() if not row['_is_ile_leu']]
+
+        print(f"I/L二肽数量: {len(ile_leu_dipeptides)}")
+        print(f"其他二肽数量: {len(other_dipeptides)}")
+
+        # 第三步：I/L二肽输出所有level1和level2
+        ile_leu_level1 = [row for row in ile_leu_dipeptides if row['level results'] == 'level 1']
+        ile_leu_level2 = [row for row in ile_leu_dipeptides if row['level results'] == 'level 2']
+
+        print(f"I/L二肽 level1: {len(ile_leu_level1)}")
+        print(f"I/L二肽 level2: {len(ile_leu_level2)}")
+
+        final_ile_leu = ile_leu_level1 + ile_leu_level2
+        print(f"输出所有level1和level2的I/L二肽，共{len(final_ile_leu)}个")
+
+        # 第四步：对二十种氨基酸特殊处理
+        # 首先，对氨基酸（除了I和L）进行RT差值0.1范围内的合并
+        amino_acid_list = []
+        for row in amino_acid_results:
+            amino_acid_list.append(row.to_dict())
+
+        # 应用RT合并逻辑
+        merged_amino_acids = merge_close_rt_amino_acids(amino_acid_list)
+
+        # 将合并后的氨基酸转换回DataFrame格式
+        amino_acid_results_merged = []
+        for aa in merged_amino_acids:
+            # 创建Series对象
+            aa_series = pd.Series(aa)
+            amino_acid_results_merged.append(aa_series)
+
+        print(f"氨基酸RT合并后数量: {len(amino_acid_results_merged)}")
+
+        # 第五步：氨基酸按输入行分组，选择每个输入行中的前两个（按总响应排序，然后按RT排序）
+        amino_acid_by_input = {}
+        for row in amino_acid_results_merged:
+            input_index = row['_input_index']
+            if input_index not in amino_acid_by_input:
+                amino_acid_by_input[input_index] = []
+            amino_acid_by_input[input_index].append(row)
+
+        final_amino_acids = []
+        for input_index, rows in amino_acid_by_input.items():
+            # 对每个输入行的氨基酸按总响应降序排序
+            rows_sorted_by_intensity = sorted(rows, key=lambda x: x.get('_total_intensity', 0), reverse=True)
+
+            # 取前两个总响应最高的
+            top_two_by_intensity = rows_sorted_by_intensity[:2]
+
+            # 再按RT升序排序
+            if len(top_two_by_intensity) > 0 and 'RT' in top_two_by_intensity[0]:
+                top_two_sorted_by_rt = sorted(top_two_by_intensity, key=lambda x: x.get('RT', 0))
+            else:
+                top_two_sorted_by_rt = top_two_by_intensity
+
+            final_amino_acids.extend(top_two_sorted_by_rt)
+
+        print(f"二十种氨基酸处理结果: {len(final_amino_acids)}")
+
+        # 第六步：对其他化合物（包括其他二肽）进行RT合并处理
+        # 合并其他二肽和其他化合物
+        other_compounds = other_dipeptides + other_compounds_results
+
+        # 转换为字典列表以便处理
+        other_compounds_list = []
+        for row in other_compounds:
+            other_compounds_list.append(row.to_dict())
+
+        # 应用RT合并逻辑（除了I、L氨基酸）
+        merged_other_compounds = merge_close_rt_compounds(other_compounds_list)
+
+        # 将合并后的其他化合物转换回DataFrame格式
+        other_compounds_merged = []
+        for compound in merged_other_compounds:
+            compound_series = pd.Series(compound)
+            other_compounds_merged.append(compound_series)
+
+        print(f"其他化合物RT合并后数量: {len(other_compounds_merged)}")
+
+        # 第七步：按name去重（不同行内容匹配到同一name）- 修改为优先总响应，其次碎片数量
+        name_to_best_result = {}
+
+        for row in other_compounds_merged:
+            name = row['name']
+            total_intensity = row.get('_total_intensity', 0)
+            fragment_count = row.get('_fragment_count', 0)
+
+            if name not in name_to_best_result:
+                name_to_best_result[name] = row
+            else:
+                existing_row = name_to_best_result[name]
+                existing_total_intensity = existing_row.get('_total_intensity', 0)
+
+                # 优先比较总响应
+                if total_intensity > existing_total_intensity:
+                    name_to_best_result[name] = row
+                elif total_intensity == existing_total_intensity:
+                    # 总响应相同，比较碎片数量
+                    existing_fragment_count = existing_row.get('_fragment_count', 0)
+                    if fragment_count > existing_fragment_count:
+                        name_to_best_result[name] = row
+
+        final_other_compounds = list(name_to_best_result.values())
+        print(f"其他化合物去重后数量: {len(final_other_compounds)}")
+
+        # 合并最终结果
+        final_results = final_ile_leu + final_amino_acids + final_other_compounds
+
+        # 重新创建DataFrame
+        final_df = pd.DataFrame(final_results)
+
+        # 删除临时列
+        temp_columns_to_drop = ['_fragment_count', '_total_intensity', '_input_index', '_db_feature1', '_db_feature2',
+                                '_is_dipeptide', '_is_ile_leu', '_is_amino_acid', '_has_top5_match', '_has_top3_match',
+                                '_top3_threshold', '_top5_threshold']
+        for col in temp_columns_to_drop:
+            if col in final_df.columns:
+                final_df = final_df.drop(col, axis=1)
+
+        # 重新排列列的顺序：先原始列，后新列
+        final_df = final_df[original_columns + extra_columns]
+
+        print(f"去重后行数: {len(final_df)}")
+        print(f"最终I/L二肽数量: {len(final_ile_leu)}")
+        print(f"最终二十种氨基酸数量: {len(final_amino_acids)}")
+        print(f"最终其他化合物数量: {len(final_other_compounds)}")
+
+        # 按行去重和排序
+        print("开始按行去重和排序...")
+
+        # 创建一个字典来存储每个输入行的最佳结果
+        row_to_best_result = {}
+
+        # 用于排序的辅助函数：将level转换为数字优先级
+        def level_to_priority(level_str):
+            if level_str == 'level 1':
+                return 3
+            elif level_str == 'level 2':
+                return 2
+            elif level_str == 'level 3':
+                return 1
+            else:
+                return 0
+
+        # 遍历最终结果中的每一行
+        for idx, row in final_df.iterrows():
+            # 使用输入行的关键信息作为标识（这里假设m/z和RT可以唯一标识一行）
+            # 如果RT不存在，我们可以使用其他列组合
+            row_key = f"{row['m/z']}_{row['RT'] if 'RT' in row and not pd.isna(row['RT']) else idx}"
+
+            # 如果这一行还没有最佳结果，直接存储
+            if row_key not in row_to_best_result:
+                row_to_best_result[row_key] = row
+            else:
+                # 比较当前行和已存储的最佳行
+                current_row = row
+                best_row = row_to_best_result[row_key]
+
+                # 计算level优先级
+                current_priority = level_to_priority(current_row.get('level results', ''))
+                best_priority = level_to_priority(best_row.get('level results', ''))
+
+                # 比较优先级
+                if current_priority > best_priority:
+                    # 当前行级别更高
+                    row_to_best_result[row_key] = current_row
+                elif current_priority == best_priority:
+                    # 级别相同，比较总响应
+                    # 计算当前行的总响应（从feature ion列）
+                    current_fragment_count, current_total_intensity = calculate_feature_ions_stats(
+                        current_row.get('feature ion', ''))
+                    best_fragment_count, best_total_intensity = calculate_feature_ions_stats(
+                        best_row.get('feature ion', ''))
+
+                    if current_total_intensity > best_total_intensity:
+                        # 当前行总响应更高
+                        row_to_best_result[row_key] = current_row
+                    elif current_total_intensity == best_total_intensity:
+                        # 总响应相同，比较匹配碎片数量
+                        if current_fragment_count > best_fragment_count:
+                            row_to_best_result[row_key] = current_row
+                        # 如果连碎片数量都相同，保留原来的（最早出现的）
+
+        # 将字典转换回DataFrame
+        deduplicated_results = list(row_to_best_result.values())
+        final_df = pd.DataFrame(deduplicated_results)
+
+        print(f"按行去重后行数: {len(final_df)}")
+
+        # 按m/z从高到低排序
+        if 'm/z' in final_df.columns:
+            # 确保m/z是数值类型
+            final_df['m/z'] = pd.to_numeric(final_df['m/z'], errors='coerce')
+            final_df = final_df.sort_values(by='m/z', ascending=False)
+            print("已按m/z从高到低排序")
+
+        return final_df
+
+    except Exception as e:
+        print(f"数据库匹配过程中出现错误: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
+
+
+def main():
+    """主函数"""
+
+    # 文件路径
+    input_file = "D:/hrr/data/topic/extract-ions/extracted-ms2-ions-251217-2-YSH-1.xlsx"
+    database_file = "D:/hrr/data/topic/derivatization identification/file2.xlsx"
+    output_file = "D:/hrr/data/topic/derivatization identification/output-combined-results-260321-BP-YSH-1.xlsx"
+
+    print("=" * 60)
+    print("步骤1: 元素组成计算")
+    print("=" * 60)
+    print("处理步骤:")
+    print("1. 读取m/z值和MS/MS数据")
+    print("2. 检查MS/MS中是否有170.0964 ± 0.015范围内的碎片（强度≥30）")
+    print("3. 计算可能的元素组成 (±10ppm)")
+    print("4. 应用C-H-N关系: H ≤ 2×C + N + 3")
+    print("5. 应用氮规则: N偶数/0→m/z整数奇数; N奇数→m/z整数偶数")
+    print("6. 只输出氮原子数>2的结果")
+
+    # 步骤1: 元素组成计算
+    elemental_df = calculate_elemental_composition_with_msms(input_file, ppm_tolerance=10)
+
+    if elemental_df is None or len(elemental_df) == 0:
+        print("\n元素组成计算未找到任何结果，程序结束。")
+        return
+
+    print(f"\n步骤1完成！找到 {len(elemental_df)} 个符合条件的分子式")
+
+    print("\n" + "=" * 60)
+    print("步骤2: 数据库匹配")
+    print("=" * 60)
+
+    # 步骤2: 数据库匹配
+    matching_df = database_matching(elemental_df, database_file)
+
+    # 创建Excel写入器
+    with pd.ExcelWriter(output_file, engine='openpyxl') as writer:
+        # 写入元素组成结果到sheet1
+        if len(elemental_df) > 0:
+            elemental_df.to_excel(writer, sheet_name='Elemental_Composition', index=False)
+            print(f"代码1结果已保存到sheet: Elemental_Composition ({len(elemental_df)}行)")
+        else:
+            empty_df = pd.DataFrame(columns=['Nitrogen_Count', 'm/z', 'MS/MS', 'elemental composition'])
+            empty_df.to_excel(writer, sheet_name='Elemental_Composition', index=False)
+            print("代码1结果为空")
+
+        # 写入数据库匹配结果到sheet2
+        if matching_df is not None and len(matching_df) > 0:
+            matching_df.to_excel(writer, sheet_name='Database_Matching', index=False)
+            print(f"代码2结果已保存到sheet: Database_Matching ({len(matching_df)}行)")
+        else:
+            original_columns = elemental_df.columns.tolist()
+            extra_columns = ['ppm', 'name', 'derivatives-formulas', 'feature ion', 'level results',
+                             '前3响应强度阈值', '前5响应强度阈值']
+            empty_df = pd.DataFrame(columns=original_columns + extra_columns)
+            empty_df.to_excel(writer, sheet_name='Database_Matching', index=False)
+            print("代码2结果为空")
+
+        # 添加参数说明
+        param_data = {
+            '参数': ['输入文件', '数据库文件', 'C原子数范围', 'H原子数范围', 'O原子数范围',
+                     'N原子数范围', 'S原子数范围', 'P原子数范围', 'C-H-N关系', 'ppm容差',
+                     '氮规则', '170.0964碎片条件', '输出要求', 'Level判断规则', 'RT合并规则'],
+            '值': [os.path.basename(input_file), os.path.basename(database_file),
+                   '0-100', '0-100', '0-20', '0-10', '0-3', '0-3',
+                   'H ≤ 2×C + N + 3', f'±10',
+                   'N偶数/0→m/z整数奇数; N奇数→m/z整数偶数',
+                   '强度≥30且在170.0814-170.1114范围内',
+                   '只输出氮原子数>2的结果',
+                   'Level 1: MS/MS与feature1、feature2都有匹配，且每一个feature所匹配到的至少一个值强度≥100，并且匹配到的碎片的强度至少有一个匹配碎片在响应前5中\n' +
+                   'Level 2-1: MS/MS与feature1、feature2都有匹配，但其中一个feature所有匹配到的碎片强度最高值都在30-100之间，另一个feature至少有一个匹配碎片强度≥100，并且匹配到的碎片强度至少有一个在响应前5中\n' +
+                   'Level 2-2: MS/MS与feature1、feature2都有匹配，两个feature匹配到的碎片强度最高值都在30-100之间，并且匹配到的碎片强度至少有一个在响应前3中\n' +
+                   'Level 3-1: MS/MS与两个feature都有匹配，一个feature至少有一个匹配碎片强度≥30，另一个feature所有匹配强度＜30，并且匹配到的碎片的强度至少有一个在响应前3中\n' +
+                   'Level 3-2: MS/MS与feature1或feature2其中一个有匹配且至少一个匹配到的值冒号后的数字强度≥100，并且匹配到的碎片的强度至少有一个在响应前3中',
+                   '除了I、L这两种氨基酸，其他的化合物name相同但不同行且RT差值在0.1范围内的只选择总响应最高的输出']
+        }
+        param_df = pd.DataFrame(param_data)
+        param_df.to_excel(writer, sheet_name='Parameters', index=False)
+
+    print(f"\n处理完成！结果已保存到: {output_file}")
+    print(f"输出文件包含以下工作表:")
+    print(f"  1. Elemental_Composition: 代码1结果（{len(elemental_df)}行）")
+    if matching_df is not None:
+        print(f"  2. Database_Matching: 代码2结果（{len(matching_df)}行）")
+    else:
+        print(f"  2. Database_Matching: 代码2结果（0行）")
+    print(f"  3. Parameters: 处理参数")
+
+
+if __name__ == "__main__":
+    main()
